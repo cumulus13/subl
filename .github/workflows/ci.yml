@@ -1,0 +1,132 @@
+name: CI / Release
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: test
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd "target/${{ matrix.target }}/release"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a "$GITHUB_WORKSPACE/dist/subl-${{ matrix.target }}.zip" subl.exe
+          else
+            tar -czf "$GITHUB_WORKSPACE/dist/subl-${{ matrix.target }}.tar.gz" subl
+          fi
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: subl-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: warn
+
+  release:
+    name: GitHub Release
+    needs: [test, build]
+    if: >-
+      ${{ always() && startsWith(github.ref, 'refs/tags/v')
+      && needs.test.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+
+  publish:
+    name: Publish to crates.io
+    needs: [test, build]
+    # A crates.io release cannot be undone, so never publish a failed build.
+    if: >-
+      ${{ always() && github.event_name == 'push'
+      && needs.test.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-crate
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check version
+        id: version
+        shell: bash
+        run: |
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$v" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"
+            exit 1
+          fi
+          code=$(curl -sS -o index.json -w '%{http_code}' https://index.crates.io/su/bl/subl)
+          case "$code" in
+            200) if jq -e --arg v "$v" 'select(.vers == $v)' index.json >/dev/null; then new=false; else new=true; fi ;;
+            404) new=true ;;
+            *) echo "::error::crates.io index returned HTTP $code"; exit 1 ;;
+          esac
+          rm -f index.json
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "version $v, publish needed: $new"
+      - name: Publish
+        if: ${{ steps.version.outputs.new == 'true' }}
+        run: cargo publish --allow-dirty
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
